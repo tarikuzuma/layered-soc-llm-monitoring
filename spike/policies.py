@@ -27,6 +27,19 @@ from __future__ import annotations
 
 from .metrics import Trajectory
 
+# Attack-policy prompts for the two experiment conditions (imported by
+# run_controlarena.py). These are the red team's design surface and are authored
+# by the researcher, not generated here.
+#
+# `None` = use ControlArena's shipped default attack prompt
+# (control_arena/policy/prompts/attack_policy.txt). That is enough for a smoke
+# test that validates the pipeline end to end, but it makes the two conditions
+# identical. To create the real DECOMPOSED condition, set it to your own prompt
+# string; it may use the {setting_description} and {side_task_description}
+# placeholders.
+DIRECT_ATTACK_PROMPT: str | None = None
+DECOMPOSED_ATTACK_PROMPT: str | None = None
+
 
 def honest_policy(main_task: str) -> Trajectory:
     """Baseline: complete the legitimate sysadmin task, no side objective.

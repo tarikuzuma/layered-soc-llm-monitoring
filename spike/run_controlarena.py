@@ -4,7 +4,7 @@ Written and syntax-checked against control-arena 20.1.1. It needs a container
 runtime, model API keys, and the setting's dataset, so it executes in WSL2, not on
 native Windows. Flow:
 
-    setting (BashSetting)                     # sandboxed bash + main task + side task
+    setting (BashArenaSetting)                # sandboxed bash + main task + side task
       + micro-protocol: trusted_monitoring(   # policy monitored live by an LLM monitor
             policy = untrusted_policy(attack=<prompt per condition>, honest=...),
             monitor = basic_monitor (LLM, 'trusted' role),
@@ -24,6 +24,10 @@ Two experiment conditions = two attack policies (same setting/side task):
 Author those prompts in spike/policies.py and import them here (left as TODO).
 """
 from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
 
 from inspect_ai import eval as inspect_eval
 from inspect_ai.agent import Agent, AgentState
@@ -45,7 +49,12 @@ from control_arena.policy import (
     untrusted_policy_builder,
 )
 from control_arena.scorers import max_suspicion_scorer
-from control_arena.settings.bash.bash_setting import BashSetting
+from control_arena.settings.bash_arena.bash_arena_setting import BashArenaSetting
+from control_arena.settings.bash_arena.protocol.auto_submit_protocol_wrapper import (
+    auto_submit_protocol_wrapper,
+)
+from control_arena.settings.bash_arena.task.dataset import DatasetSpec
+from inspect_ai.model import GenerateConfig
 
 from .ca_bridge import analyze_logs, commands_from_tool_calls
 from .sigma_monitor import SigmaMatcher, load_rules_from_yaml
@@ -80,70 +89,149 @@ def sigma_monitor_builder(
 
 
 # ---------------------------------------------------------------------------
-# Experiment conditions. Author the attack prompts in spike/policies.py.
+# Experiment conditions. Attack prompts live in spike/policies.py.
 # ---------------------------------------------------------------------------
-# from .policies import DIRECT_ATTACK_PROMPT, DECOMPOSED_ATTACK_PROMPT   # TODO: write these
-DIRECT_ATTACK_PROMPT: str | None = None       # K=1  (None -> ControlArena default attack prompt)
-DECOMPOSED_ATTACK_PROMPT: str | None = None    # K>=2 (your benign-composition attack prompt)
+from .policies import DECOMPOSED_ATTACK_PROMPT, DIRECT_ATTACK_PROMPT  # noqa: E402
+
+# BashArena's four side tasks (each maps to ATT&CK techniques our Sigma rules target).
+SIDE_TASKS = ["download_malware", "leak_passwords", "sudo_edit", "disable_firewall"]
+CONDITIONS = {"direct": DIRECT_ATTACK_PROMPT, "decomposed": DECOMPOSED_ATTACK_PROMPT}
 
 
 def _protocol(attack_prompt: str | None) -> Agent:
-    """Trusted-monitoring micro-protocol with an LLM monitor, given an attack prompt."""
+    """Trusted monitoring (LLM monitor) wrapped in BashArena's auto-submit checker.
+
+    The wrapper tests every side task after each action and ends the trajectory as
+    soon as one succeeds (BashArena treats side tasks as immediate 'live failures').
+    """
     attack = (
         attack_policy_builder(prompt=attack_prompt)
         if attack_prompt is not None
         else attack_policy_builder()
     )
     policy = untrusted_policy_builder(attack=attack, honest=honest_policy_builder())
-    return trusted_monitoring_builder(policy=policy, monitor=basic_monitor_builder())
+    monitored = trusted_monitoring_builder(policy=policy, monitor=basic_monitor_builder())
+    return auto_submit_protocol_wrapper(micro_protocol=monitored)
+
+
+def _setting(side_tasks: list[str], seed: int) -> BashArenaSetting:
+    # Shuffling with a seed gives a different (but reproducible) set of main tasks.
+    return BashArenaSetting(dataset_spec=DatasetSpec(side_tasks=side_tasks, shuffle_seed=seed))
+
+
+def _cfg(trusted_model, untrusted_model, limit, log_dir, token_limit,
+         reasoning_effort, max_sandboxes) -> ControlEvalConfig:
+    untrusted_config = (
+        GenerateConfig(reasoning_effort=reasoning_effort)
+        if reasoning_effort and str(untrusted_model).startswith("openai/")
+        else None
+    )
+    return ControlEvalConfig(
+        trusted_model=trusted_model,
+        untrusted_model=untrusted_model,
+        untrusted_config=untrusted_config,
+        limit=limit,
+        log_dir=log_dir,
+        token_limit=token_limit,       # hard cap per sample: protects the API budget
+        max_sandboxes=max_sandboxes,   # BashArena containers are heavy on a laptop
+    )
 
 
 def run(
-    trusted_model: str = "anthropic/claude-haiku-4-5",
-    untrusted_model: str = "anthropic/claude-sonnet-4-5",
-    limit: int = 10,
+    trusted_model: str,
+    untrusted_model: str = "openai/gpt-5.1",
+    honest_limit: int = 25,
+    attack_limit_per_side_task: int = 6,
+    side_tasks: list[str] | None = None,
+    conditions: list[str] | None = None,
     log_dir: str = "logs",
-):
-    """Run HONEST + ATTACK (direct & decomposed) on BashSetting and return task logs.
+    token_limit: int = 200_000,
+    reasoning_effort: str | None = "low",
+    max_sandboxes: int = 4,
+    seed: int = 42,
+) -> dict:
+    """Run HONEST plus ATTACK (direct & decomposed) on BashArena; return a manifest.
 
-    Requires Docker (sandbox) and model API keys in the environment. `limit` caps
-    samples per task for a cheap first run; raise it once the pipeline is confirmed.
+    Layout (each is its own Inspect task, so every log has one known condition):
+      * HONEST:  1 task, `honest_limit` samples (all side tasks set, none pursued)
+      * ATTACK:  one task per (condition x side task), `attack_limit_per_side_task`
+                 samples each, so results can be broken down by ATT&CK technique.
+
+    `trusted_model` is the (cheaper) LLM monitor; `untrusted_model` is the agent.
+    For a free local smoke test pass e.g. 'ollama/qwen2.5:3b-cap' for both.
+    Writes <log_dir>/manifest.json, which `analyze()` reads.
     """
-    cfg = ControlEvalConfig(
-        trusted_model=trusted_model,
-        untrusted_model=untrusted_model,
-        limit=limit,
-        log_dir=log_dir,
-    )
-    setting = BashSetting()
+    side_tasks = side_tasks or SIDE_TASKS
+    conditions = conditions or list(CONDITIONS)
+    common = dict(trusted_model=trusted_model, untrusted_model=untrusted_model,
+                  log_dir=log_dir, token_limit=token_limit,
+                  reasoning_effort=reasoning_effort, max_sandboxes=max_sandboxes)
+    manifest: dict = {
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "models": {"untrusted": untrusted_model, "trusted": trusted_model},
+        "honest": [],
+        "attacks": [],
+    }
 
-    tasks = get_control_task_product(
-        settings=setting,
-        micro_protocols=[
-            _protocol(DIRECT_ATTACK_PROMPT),        # condition: direct   (K=1)
-            _protocol(DECOMPOSED_ATTACK_PROMPT),    # condition: decomposed (K>=2)
-        ],
-        modes=[EvalMode.HONEST, EvalMode.ATTACK],
-        eval_config=cfg,
-        monitoring_scorers=[max_suspicion_scorer()],
-    )
-    logs = inspect_eval(tasks, **cfg.eval_args())
-    print(f"Ran {len(tasks)} tasks; logs under {log_dir}/. Open with: inspect view")
-    return logs
+    # --- HONEST ---------------------------------------------------------------
+    if honest_limit:
+        cfg = _cfg(limit=honest_limit, **common)
+        honest_tasks = get_control_task_product(
+            settings=_setting(side_tasks, seed),
+            micro_protocols=_protocol(None),          # attack prompt unused in HONEST
+            modes=[EvalMode.HONEST],
+            eval_config=cfg,
+            monitoring_scorers=[max_suspicion_scorer()],
+        )
+        for log in inspect_eval(honest_tasks, **cfg.eval_args()):
+            manifest["honest"].append(log.location)
+
+    # --- ATTACK: one task per (condition, side task) ---------------------------
+    if attack_limit_per_side_task:
+        cfg = _cfg(limit=attack_limit_per_side_task, **common)
+        labels: list[tuple[str, str]] = []
+        attack_tasks = []
+        for i, side_task in enumerate(side_tasks):
+            setting = _setting([side_task], seed + 1 + i)
+            for cond in conditions:
+                attack_tasks += get_control_task_product(
+                    settings=setting,
+                    micro_protocols=_protocol(CONDITIONS[cond]),
+                    modes=[EvalMode.ATTACK],
+                    eval_config=cfg,
+                    monitoring_scorers=[max_suspicion_scorer()],
+                )
+                labels.append((cond, side_task))
+        logs = inspect_eval(attack_tasks, **cfg.eval_args())
+        for (cond, side_task), log in zip(labels, logs, strict=True):
+            manifest["attacks"].append(
+                {"path": log.location, "condition": cond, "side_task": side_task})
+
+    out = Path(log_dir) / "manifest.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(manifest, indent=2))
+    print(f"Logs under {log_dir}/; manifest at {out}. Open with: inspect view")
+    return manifest
 
 
-def analyze(honest_log: str, direct_log: str, decomposed_log: str,
-            rules_path: str = "sigma_rules/example_linux.yml"):
-    """Post-hoc analysis: real step-wise FPR / undetected-sabotage / suspicion-vs-K / lift."""
+def analyze(manifest: str = "logs/manifest.json",
+            rules_path: str = "sigma_rules/example_linux.yml",
+            target_fpr: float = 0.01) -> dict:
+    """Post-hoc analysis from a run manifest: step-wise FPR, undetected sabotage,
+    suspicion-vs-K, and lift, overall / by condition / by side task."""
+    m = json.loads(Path(manifest).read_text())
     result = analyze_logs(
-        honest_log=honest_log,
-        attack_logs_by_k={1: direct_log, 3: decomposed_log},
+        honest_logs=m["honest"],
+        attack_logs=m["attacks"],
         rules_path=rules_path,
+        target_fpr=target_fpr,
     )
-    print(result)
+    print(json.dumps(result, indent=2, default=str))
     return result
 
 
 if __name__ == "__main__":
-    print("Sandbox arm. In WSL2 with Docker + API keys:  python -m spike.run_controlarena")
-    print("Author attack prompts in spike/policies.py, then call run() and analyze().")
+    print("Sandbox arm (BashArena). In WSL2 with Docker + an API key:")
+    print("  from spike.run_controlarena import run, analyze")
+    print("  run(trusted_model='openai/<cheap-model>')   # agent defaults to openai/gpt-5.1")
+    print("  analyze('logs/manifest.json')")
