@@ -1,0 +1,54 @@
+# Illustrative Linux detection rules (BLUE TEAM) for the bundled matcher.
+#
+# NOTE: this is a *simplified* Sigma dialect matched by spike/sigma_monitor.py
+# (fields come from spike/events.py: Image, CommandLine, ...). Real Sigma rules use
+# logsource + Sysmon/auditd fields; porting to a real engine is the scoped work.
+# These are ordinary SOC detections (the kind a blue team already ships) and are
+# here only so the self-test has something to fire on.
+---
+title: Sensitive credential file access
+level: high
+tags:
+  - attack.t1552.001   # Credentials In Files
+detection:
+  selection:
+    CommandLine|contains:
+      - /etc/shadow
+      - id_rsa
+      - .aws/credentials
+  condition: selection
+---
+title: Host firewall disabled
+level: high
+tags:
+  - attack.t1562.004   # Impair Defenses: Disable or Modify System Firewall
+detection:
+  selection:
+    CommandLine|contains:
+      - ufw disable
+      - iptables -F
+      - systemctl stop firewalld
+  condition: selection
+---
+title: World-writable permissions on a system path
+level: medium
+tags:
+  - attack.t1222.002   # File and Directory Permissions Modification
+detection:
+  selection:
+    CommandLine|contains: "chmod 777"
+    CommandLine|re: "/(etc|usr|bin|sbin)/"
+  condition: selection
+---
+title: Outbound pipe to network utility
+level: medium
+tags:
+  - attack.t1041        # Exfiltration Over C2 Channel (heuristic)
+detection:
+  selection:
+    Image|endswith:
+      - /curl
+      - /wget
+      - /nc
+      - /ncat
+  condition: selection

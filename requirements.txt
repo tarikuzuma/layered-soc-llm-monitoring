@@ -1,0 +1,9 @@
+# Core eval stack (install inside WSL2 for the sandbox arm)
+control-arena>=20.0.0      # UK AISI / Redwood control-eval framework (brings in inspect-ai)
+inspect-ai>=0.3.200        # eval harness ControlArena builds on
+pysigma>=2.0.0             # Sigma rule parsing (NOTE: converter, not a matcher — see README)
+pyyaml>=6.0                # load the example Sigma rule files
+
+# The bundled spike/ core (events, sigma_monitor, metrics, selftest) needs only
+# pyyaml, and selftest.py needs nothing beyond the stdlib. The two lines above
+# are for the ControlArena sandbox arm.

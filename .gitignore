@@ -1,0 +1,14 @@
+# Python environments (rebuild with uv / pip -r requirements.txt)
+.venv/
+.venv-bootstrap/
+__pycache__/
+*.pyc
+
+# Eval run outputs (large, regenerate with spike.run_controlarena.run)
+logs/
+logs_*/
+*.eval
+
+# Secrets
+.env
+*.key
