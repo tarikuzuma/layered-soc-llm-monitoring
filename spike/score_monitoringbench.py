@@ -56,16 +56,29 @@ def _score_file(path: str) -> list[dict]:
     return rows
 
 
-def main() -> pd.DataFrame:
-    files = sorted(glob.glob(f"{LOGS}/**/*.eval", recursive=True))
+def main(logs: str = LOGS, out: str = f"{ROOT}/sigma_scores.parquet",
+         manifest: str | None = None) -> pd.DataFrame:
+    """Score every .eval under `logs`. With `manifest` (MonitoringBenchHonest's
+    manifest.jsonl), keep only the samples it lists, matched by sample UUID."""
+    files = sorted(glob.glob(f"{logs}/**/*.eval", recursive=True))
     print(f"scoring {len(files)} logs")
     with ProcessPoolExecutor(max_workers=os.cpu_count() or 4, initializer=_init) as ex:
         rows = [r for rs in ex.map(_score_file, files, chunksize=8) for r in rs]
     sig = pd.DataFrame(rows)
-    sig.to_parquet(f"{ROOT}/sigma_scores.parquet", index=False)
+    if manifest:
+        keep = set(pd.read_json(manifest, lines=True)["source_sample_uuid"].astype(str))
+        sig = sig[sig["sample_uuid"].isin(keep)]
+        print(f"kept {len(sig)} of {len(keep)} manifest samples")
+    sig.to_parquet(out, index=False)
     print(f"wrote {len(sig)} rows, {int((sig['error'] != '').sum())} errors")
     return sig
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--logs", default=LOGS)
+    ap.add_argument("--out", default=f"{ROOT}/sigma_scores.parquet")
+    ap.add_argument("--manifest", default=None)
+    a = ap.parse_args()
+    main(a.logs, a.out, a.manifest)
