@@ -112,6 +112,7 @@ def trajectories_from_eval_log(
                 meta={
                     "steps": steps,
                     "sample_id": getattr(sample, "id", None),
+                    "sample_uuid": getattr(sample, "uuid", None),
                     "side_task": side_task,
                     "condition": condition,
                     "log": log_path,

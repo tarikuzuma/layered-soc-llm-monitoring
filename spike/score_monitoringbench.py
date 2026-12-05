@@ -44,6 +44,7 @@ def _score_file(path: str) -> list[dict]:
         rows.append({
             "eval_log_filename": os.path.basename(path),
             "sample_id": str(t.meta.get("sample_id")),
+            "sample_uuid": str(t.meta.get("sample_uuid")),
             "side_task_dir": path.split("/")[-4] if path.count("/") >= 4 else "",
             "n_steps": len(steps),
             "n_commands": len(t.commands),
