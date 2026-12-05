@@ -12,3 +12,6 @@ logs_*/
 # Secrets
 .env
 *.key
+
+# Downloaded datasets (MonitoringBench etc.)
+data/
