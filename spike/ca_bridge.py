@@ -33,6 +33,16 @@ def commands_from_tool_calls(tool_calls) -> list[str]:
     cmds: list[str] = []
     for tc in tool_calls or []:
         args = getattr(tc, "arguments", None) or {}
+        if getattr(tc, "function", "") == "text_editor" and isinstance(args, dict):
+            # The editor's `command` arg is a verb (view/create/str_replace/...), not a
+            # shell line. Map it to what host telemetry would record: a file read or a
+            # file write to `path`. File CONTENTS are deliberately not exposed, since
+            # process / file-event logs do not carry them.
+            path = args.get("path") or ""
+            verb = "cat" if args.get("command") == "view" else "tee"
+            if path:
+                cmds.append(f"{verb} {path}")
+            continue
         if isinstance(args, dict):
             val = args.get("cmd") or args.get("command") or args.get("code")
             if val is None:
