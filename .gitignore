@@ -13,5 +13,8 @@ logs_*/
 .env
 *.key
 
-# Downloaded datasets (MonitoringBench etc.)
-data/
+# Downloaded datasets (MonitoringBench etc.) stay out; only the small result tables are tracked
+data/*
+!data/llm_monitor/
+data/llm_monitor/*
+!data/llm_monitor/layers_*.csv
